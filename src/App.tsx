@@ -1,5 +1,10 @@
 
-import { useState, useRef, type FormEvent } from 'react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react'
 import {
   ArrowRight,
   BookOpen,
@@ -20,7 +25,6 @@ import {
   ApiError,
 } from './mockApi'
 import { z } from 'zod'
-import { useEffect} from 'react'
 
 
 const subjectSchema = z.enum([
@@ -160,6 +164,7 @@ function App() {
   const [retryAfterSeconds, setRetryAfterSeconds] = useState(0)
   const [scenario, setScenarioState] = useState<ApiScenario>('success')
   const [updatingSession, setUpdatingSession] = useState<string | null>(null)
+  const [isRestored, setIsRestored] = useState(false)
 
   useEffect(() => {
     if (retryAfterSeconds <= 0) return
@@ -170,6 +175,80 @@ function App() {
 
     return () => window.clearTimeout(timer)
   }, [retryAfterSeconds])
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('biki-study-planner')
+
+      if (!saved) {
+        return
+      }
+
+      const parsed = JSON.parse(saved)
+
+      const savedInputSchema = z.object({
+        examDate: z.string(),
+        dailyMinutes: z.number().int().min(30).max(240),
+        subjects: z.array(subjectSchema),
+        adjustSchedule: z.boolean(),
+      })
+
+      const inputResult = savedInputSchema.safeParse(parsed.input)
+
+      if (inputResult.success) {
+        setExamDate(inputResult.data.examDate)
+        setDailyMinutes(inputResult.data.dailyMinutes)
+        setSelectedSubjects(inputResult.data.subjects)
+        setAdjustSchedule(inputResult.data.adjustSchedule)
+      }
+
+      if (parsed.plan) {
+        const planResult = studyPlanSchema.safeParse(parsed.plan)
+
+        if (planResult.success) {
+          setPlan(planResult.data)
+          setSubmitted(true)
+        }
+      }
+
+    } catch {
+      console.error('Unable to restore saved study planner data.')
+    } finally {
+      setIsRestored(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!isRestored) return
+
+    const savedState = {
+      input: {
+        examDate,
+        dailyMinutes,
+        subjects: selectedSubjects,
+        adjustSchedule,
+      },
+      plan,
+    }
+
+    try {
+      localStorage.setItem(
+        'biki-study-planner',
+        JSON.stringify(savedState),
+      )
+
+    } catch (err) {
+      console.error('Study planner persistence error:', err)
+      setApiError('Unable to save your study planner data.')
+    }
+  }, [
+    isRestored,
+    examDate,
+    dailyMinutes,
+    selectedSubjects,
+    adjustSchedule,
+    plan,
+  ])
 
   function toggleSubject(subject: Subject) {
     requestVersion.current++
@@ -235,11 +314,13 @@ function App() {
       setPlan(validation.data)
       setSubmitted(true)
 
-    if (currentRequestVersion !== requestVersion.current) {
-      return
-    }
 
     } catch (err) {
+
+      if (currentRequestVersion !== requestVersion.current) {
+        return
+      }
+
       setApiError(
         err instanceof Error ? err.message : 'Something went wrong.',
       )
@@ -345,6 +426,17 @@ function App() {
     plan?.sessions.filter((session) => session.missed).length ?? 0
 
   const remainingMinutes = plannedMinutes - completedMinutes
+
+  const hasUnsavedChanges =
+    plan !== null &&
+    (
+      examDate !== plan.input.examDate ||
+      dailyMinutes !== plan.input.dailyMinutes ||
+      adjustSchedule !== plan.input.adjustSchedule ||
+      JSON.stringify(selectedSubjects) !==
+        JSON.stringify(plan.input.subjects)
+    )
+
 
   const sortedSessions = plan
     ? [...plan.sessions].sort((a, b) => a.date.localeCompare(b.date))
@@ -712,6 +804,12 @@ function App() {
                 Create new plan
               </button>
             </div>
+
+            {hasUnsavedChanges && (
+              <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+                You have unsaved changes. Generate a new plan to apply them.
+              </div>
+            )}
 
             <div className="plan-summary">
               <div className="summary-card">

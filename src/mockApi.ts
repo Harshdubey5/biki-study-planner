@@ -25,7 +25,74 @@ export class ApiError extends Error {
 
 
 let currentScenario: ApiScenario = 'success'
+
 const plans = new Map<string, StudyPlan>()
+
+const completedOperations = new Map<
+  string,
+  { payload: string; result: StudyPlan }
+>()
+
+const pendingOperations = new Map<
+  string,
+  { payload: string; promise: Promise<StudyPlan> }
+>()
+
+function runIdempotently(
+  operationId: string,
+  payload: unknown,
+  action: () => Promise<StudyPlan>,
+): Promise<StudyPlan> {
+  const payloadKey = JSON.stringify(payload)
+
+  const completed = completedOperations.get(operationId)
+
+  if (completed) {
+    if (completed.payload !== payloadKey) {
+      throw new ApiError(
+        'This operation ID was already used with a different payload.',
+        409,
+      )
+    }
+
+    return Promise.resolve(structuredClone(completed.result))
+  }
+
+  const pending = pendingOperations.get(operationId)
+
+  if (pending) {
+    if (pending.payload !== payloadKey) {
+      throw new ApiError(
+        'This operation ID is already being used with a different payload.',
+        409,
+      )
+    }
+
+    return pending.promise.then((result) => structuredClone(result))
+  }
+
+  const promise = action()
+    .then((result) => {
+      const savedResult = structuredClone(result)
+
+      completedOperations.set(operationId, {
+        payload: payloadKey,
+        result: savedResult,
+      })
+
+      return savedResult
+    })
+    .finally(() => {
+      pendingOperations.delete(operationId)
+    })
+
+  pendingOperations.set(operationId, {
+    payload: payloadKey,
+    promise,
+  })
+
+  return promise.then((result) => structuredClone(result))
+}
 
 export function setScenario(scenario: ApiScenario) {
   currentScenario = scenario
@@ -150,52 +217,52 @@ export async function generatePlan(
   input: PlanInput,
   operationId: string,
 ): Promise<StudyPlan> {
-  // Idempotency support will be added in a later step.
-  void operationId
-
-  await simulateRequest()
-
-  const planId = `plan-${Date.now()}-${Math.random()
-    .toString(36)
-    .slice(2, 8)}`
-
-  const sessions =
-    currentScenario === 'emptyPlan'
-      ? []
-      : makeSessions(input, planId)
-
-  const plan: StudyPlan = {
-    id: planId,
+  return runIdempotently(
+    operationId,
     input,
-    sessions,
-    version: 1,
-    createdAt: new Date().toISOString(),
-    unallocatedMinutes: 0,
-  }
+    async () => {
+      await simulateRequest()
 
-  // Deliberately return an invalid response to test runtime validation.
-  // Do not save this malformed response as a confirmed server plan.
-  if (currentScenario === 'malformedPlan') {
-    return {
-      ...plan,
-      sessions: [
-        {
-          id: `${planId}-invalid-session`,
-          subject: input.subjects[0],
-          date: input.examDate,
-          durationMinutes: -30,
-          completed: false,
-          missed: false,
-        },
-      ],
-    }
-  }
+      const planId = `plan-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 8)}`
 
-  plans.set(plan.id, plan)
+      const sessions =
+        currentScenario === 'emptyPlan'
+          ? []
+          : makeSessions(input, planId)
 
-  return structuredClone(plan)
+      const plan: StudyPlan = {
+        id: planId,
+        input,
+        sessions,
+        version: 1,
+        createdAt: new Date().toISOString(),
+        unallocatedMinutes: 0,
+      }
+
+      if (currentScenario === 'malformedPlan') {
+        return {
+          ...plan,
+          sessions: [
+            {
+              id: `${planId}-invalid-session`,
+              subject: input.subjects[0],
+              date: input.examDate,
+              durationMinutes: -30,
+              completed: false,
+              missed: false,
+            },
+          ],
+        }
+      }
+
+      plans.set(plan.id, plan)
+
+      return plan
+    },
+  )
 }
-
 
 export async function getPlan(planId: string): Promise<StudyPlan> {
   await simulateRequest()
@@ -215,54 +282,57 @@ export async function setSessionCompletion(
   expectedVersion: number,
   operationId: string,
 ): Promise<StudyPlan> {
-  void operationId
+  return runIdempotently(
+    operationId,
+    { sessionId, completed, expectedVersion },
+    async () => {
+      await simulateRequest()
 
-  await simulateRequest()
+      const plan = [...plans.values()].find((item) =>
+        item.sessions.some((session) => session.id === sessionId),
+      )
 
-  const plan = [...plans.values()].find((item) =>
-    item.sessions.some((session) => session.id === sessionId),
+      if (!plan) {
+        throw new Error('Session not found.')
+      }
+
+      if (currentScenario === 'completionFailure') {
+        throw new ApiError(
+          'Unable to save session progress. Please try again.',
+          500,
+        )
+      }
+
+      if (currentScenario === 'versionConflict') {
+        plan.version++
+      }
+
+      if (plan.version !== expectedVersion) {
+        throw new ApiError(
+          'This plan was updated elsewhere. Refresh the plan before trying again.',
+          409,
+        )
+      }
+
+      const session = plan.sessions.find(
+        (item) => item.id === sessionId,
+      )
+
+      if (!session) {
+        throw new Error('Session not found.')
+      }
+
+      session.completed = completed
+
+      if (completed) {
+        session.missed = false
+      }
+
+      plan.version++
+
+      return plan
+    },
   )
-
-
-  if (!plan) {
-    throw new Error('Session not found.')
-  }
-
-  if (currentScenario === 'completionFailure') {
-    throw new ApiError(
-      'Unable to save session progress. Please try again.',
-      500,
-    )
-  }
-
-  // Simulate another client updating the plan before this request.
-  if (currentScenario === 'versionConflict') {
-    plan.version++
-  }
-
-  if (plan.version !== expectedVersion) {
-    throw new ApiError(
-      'This plan was updated elsewhere. Refresh the plan before trying again.',
-      409,
-    )
-  }
-
-
-  const session = plan.sessions.find((item) => item.id === sessionId)
-
-  if (!session) {
-    throw new Error('Session not found.')
-  }
-
-  session.completed = completed
-
-  if (completed) {
-    session.missed = false
-  }
-
-  plan.version++
-
-  return structuredClone(plan)
 }
 
 export async function markSessionMissed(
@@ -270,99 +340,107 @@ export async function markSessionMissed(
   expectedVersion: number,
   operationId: string,
 ): Promise<StudyPlan> {
-  void operationId
+  return runIdempotently(
+    operationId,
+    { sessionId, expectedVersion },
+    async () => {
+      await simulateRequest()
 
-  await simulateRequest()
+      const plan = [...plans.values()].find((item) =>
+        item.sessions.some((session) => session.id === sessionId),
+      )
 
-  const plan = [...plans.values()].find((item) =>
-    item.sessions.some((session) => session.id === sessionId),
-  )
-
-  if (!plan) {
-    throw new Error('Session not found.')
-  }
-
-  if (plan.version !== expectedVersion) {
-    throw new Error('Plan has changed. Please refresh and try again.')
-  }
-
-  // Work on a copy so a failed adjustment cannot partially change the plan.
-  const updatedPlan = structuredClone(plan)
-
-  const missedSession = updatedPlan.sessions.find(
-    (session) => session.id === sessionId,
-  )
-
-  if (!missedSession) {
-    throw new Error('Session not found.')
-  }
-
-  if (missedSession.completed) {
-    throw new Error('A completed session cannot be marked as missed.')
-  }
-
-  if (missedSession.missed) {
-    return updatedPlan
-  }
-
-  missedSession.missed = true
-
-  if (updatedPlan.input.adjustSchedule) {
-    let minutesToRedistribute = missedSession.durationMinutes
-
-    const futureDates = [
-      ...new Set(
-        updatedPlan.sessions
-          .filter((session) => session.date > missedSession.date)
-          .map((session) => session.date),
-      ),
-    ].sort()
-
-    for (const date of futureDates) {
-      const minutesAlreadyPlanned = updatedPlan.sessions
-        .filter((session) => session.date === date)
-        .reduce((total, session) => total + session.durationMinutes, 0)
-
-      let availableMinutes =
-        updatedPlan.input.dailyMinutes - minutesAlreadyPlanned
-
-      while (minutesToRedistribute > 0 && availableMinutes >= 15) {
-        const duration = Math.min(
-          45,
-          minutesToRedistribute,
-          availableMinutes,
-        )
-
-        // All generated durations are in 15-minute increments.
-        if (duration < 15) break
-
-        const catchUpIndex = updatedPlan.sessions.filter(
-          (session) => session.date === date,
-        ).length
-
-        updatedPlan.sessions.push({
-          id: `${updatedPlan.id}-catchup-${missedSession.id}-${date}-${catchUpIndex}`,
-          subject: missedSession.subject,
-          date,
-          durationMinutes: duration,
-          completed: false,
-          missed: false,
-        })
-
-        minutesToRedistribute -= duration
-        availableMinutes -= duration
+      if (!plan) {
+        throw new Error('Session not found.')
       }
 
-      if (minutesToRedistribute === 0) break
-    }
+      if (plan.version !== expectedVersion) {
+        throw new Error('Plan has changed. Please refresh and try again.')
+      }
 
-    if (minutesToRedistribute > 0) {
-        updatedPlan.unallocatedMinutes += minutesToRedistribute
-    }
-  }
+      const updatedPlan = structuredClone(plan)
 
-  updatedPlan.version++
-  plans.set(updatedPlan.id, updatedPlan)
+      const missedSession = updatedPlan.sessions.find(
+        (session) => session.id === sessionId,
+      )
 
-  return structuredClone(updatedPlan)
+      if (!missedSession) {
+        throw new Error('Session not found.')
+      }
+
+      if (missedSession.completed) {
+        throw new Error('A completed session cannot be marked as missed.')
+      }
+
+      if (missedSession.missed) {
+        return updatedPlan
+      }
+
+      missedSession.missed = true
+
+      if (updatedPlan.input.adjustSchedule) {
+        let minutesToRedistribute = missedSession.durationMinutes
+
+        const futureDates = [
+          ...new Set(
+            updatedPlan.sessions
+              .filter((session) => session.date > missedSession.date)
+              .map((session) => session.date),
+          ),
+        ].sort()
+
+        for (const date of futureDates) {
+          const minutesAlreadyPlanned = updatedPlan.sessions
+            .filter((session) => session.date === date)
+            .reduce(
+              (total, session) => total + session.durationMinutes,
+              0,
+            )
+
+          let availableMinutes =
+            updatedPlan.input.dailyMinutes - minutesAlreadyPlanned
+
+          while (
+            minutesToRedistribute > 0 &&
+            availableMinutes >= 15
+          ) {
+            const duration = Math.min(
+              45,
+              minutesToRedistribute,
+              availableMinutes,
+            )
+
+            if (duration < 15) break
+
+            const catchUpIndex = updatedPlan.sessions.filter(
+              (session) => session.date === date,
+            ).length
+
+            updatedPlan.sessions.push({
+              id: `${updatedPlan.id}-catchup-${missedSession.id}-${date}-${catchUpIndex}`,
+              subject: missedSession.subject,
+              date,
+              durationMinutes: duration,
+              completed: false,
+              missed: false,
+            })
+
+            minutesToRedistribute -= duration
+            availableMinutes -= duration
+          }
+
+          if (minutesToRedistribute === 0) break
+        }
+
+        if (minutesToRedistribute > 0) {
+          updatedPlan.unallocatedMinutes += minutesToRedistribute
+        }
+      }
+
+      updatedPlan.version++
+      plans.set(updatedPlan.id, updatedPlan)
+
+      return updatedPlan
+    },
+  )
 }
