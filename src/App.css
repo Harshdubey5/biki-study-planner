@@ -910,3 +910,45 @@
     width: 100%;
   }
 }
+
+
+.session-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.session-missed-button {
+  border: 1px solid #e6a49a;
+  color: #a63d2d;
+  background: #fff7f5;
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+.session-missed-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.session-indicator.missed {
+  background: #fff0ed;
+  color: #a63d2d;
+}
+
+.missed-label {
+  color: #a63d2d !important;
+  font-weight: 600;
+}
+
+@media (max-width: 600px) {
+  .session-actions {
+    width: 100%;
+  }
+
+  .session-actions button {
+    flex: 1;
+  }
+}

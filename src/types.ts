@@ -1,3 +1,4 @@
+
 export type Subject =
   | 'Mathematics'
   | 'Science'
@@ -17,6 +18,7 @@ export interface StudySession {
   date: string
   durationMinutes: number
   completed: boolean
+  missed: boolean
 }
 
 export interface StudyPlan {
@@ -25,6 +27,7 @@ export interface StudyPlan {
   sessions: StudySession[]
   version: number
   createdAt: string
+  unallocatedMinutes: number
 }
 
 export type ApiScenario =
