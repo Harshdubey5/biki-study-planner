@@ -81,6 +81,7 @@ async function simulateRequest() {
 }
 
 
+
 function makeSessions(
   input: PlanInput,
   planId: string,
@@ -89,10 +90,16 @@ function makeSessions(
   const start = new Date('2026-12-08T12:00:00')
   const exam = new Date(`${input.examDate}T12:00:00`)
 
-  const dayCount = Math.max(
-    1,
-    Math.floor((exam.getTime() - start.getTime()) / 86400000) + 1,
+  // Only schedule days strictly before the exam date.
+  // The plan supports a maximum of seven study days.
+  const availableStudyDays = Math.max(
+    0,
+    Math.ceil(
+      (exam.getTime() - start.getTime()) / 86400000,
+    ),
   )
+
+  const dayCount = Math.min(7, availableStudyDays)
 
   // Reserve 15 minutes each day for possible catch-up work.
   const plannedDailyMinutes = input.dailyMinutes - 15
@@ -100,7 +107,11 @@ function makeSessions(
 
   let subjectIndex = 0
 
-  for (let day = 0; day < dayCount; day++) {
+  for (
+    let day = 0;
+    day < dayCount && sessions.length < 12;
+    day++
+  ) {
     const date = new Date(start)
     date.setDate(start.getDate() + day)
 
@@ -108,7 +119,9 @@ function makeSessions(
 
     for (
       let block = 0;
-      block < blocksPerDay && remaining > 0;
+      block < blocksPerDay &&
+      remaining > 0 &&
+      sessions.length < 12;
       block++
     ) {
       const duration = Math.min(45, remaining)

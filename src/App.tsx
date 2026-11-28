@@ -1,5 +1,5 @@
 
-import { useState, type FormEvent } from 'react'
+import { useState, useRef, type FormEvent } from 'react'
 import {
   ArrowRight,
   BookOpen,
@@ -17,9 +17,10 @@ import {
   setSessionCompletion,
   markSessionMissed,
   setScenario,
+  ApiError,
 } from './mockApi'
 import { z } from 'zod'
-
+import { useEffect} from 'react'
 
 
 const subjectSchema = z.enum([
@@ -29,32 +30,107 @@ const subjectSchema = z.enum([
   'History',
 ])
 
-const studyPlanSchema = z.object({
-  id: z.string().min(1),
 
-  input: z.object({
-    examDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-    dailyMinutes: z.number().int().min(30).max(240),
-    subjects: z.array(subjectSchema).min(1),
-    adjustSchedule: z.boolean(),
-  }),
+const studyPlanSchema = z
+  .object({
+    id: z.string().min(1),
 
-  sessions: z.array(
-    z.object({
-      id: z.string().min(1),
-      subject: subjectSchema,
-      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-      durationMinutes: z.number().int().positive(),
-      completed: z.boolean(),
-      missed: z.boolean(),
+    input: z.object({
+      examDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      dailyMinutes: z.number().int().min(30).max(240),
+      subjects: z.array(subjectSchema).min(1),
+      adjustSchedule: z.boolean(),
     }),
-  ).max(12),
 
-  version: z.number().int().positive(),
-  createdAt: z.string().datetime(),
-  unallocatedMinutes: z.number().int().nonnegative(),
-})
+    sessions: z
+      .array(
+        z.object({
+          id: z.string().min(1),
+          subject: subjectSchema,
+          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+          durationMinutes: z.number().int().positive(),
+          completed: z.boolean(),
+          missed: z.boolean(),
+        }),
+      )
+      .max(12),
 
+    version: z.number().int().positive(),
+    createdAt: z.string().datetime(),
+    unallocatedMinutes: z.number().int().nonnegative(),
+  })
+  .superRefine((plan, context) => {
+    const sessionIds = new Set<string>()
+    const dailyMinutes = new Map<string, number>()
+    const sessionsByDate = new Map<string, typeof plan.sessions>()
+
+    for (const session of plan.sessions) {
+      if (sessionIds.has(session.id)) {
+        context.addIssue({
+          code: 'custom',
+          message: `Duplicate session ID: ${session.id}`,
+          path: ['sessions'],
+        })
+      }
+
+      sessionIds.add(session.id)
+
+      const total =
+        (dailyMinutes.get(session.date) ?? 0) +
+        session.durationMinutes
+
+      dailyMinutes.set(session.date, total)
+
+      const dateSessions = sessionsByDate.get(session.date) ?? []
+      dateSessions.push(session)
+      sessionsByDate.set(session.date, dateSessions)
+
+      if (
+        session.date <= '2026-12-07' ||
+        session.date >= plan.input.examDate
+      ) {
+        context.addIssue({
+          code: 'custom',
+          message: 'A session has an invalid study date.',
+          path: ['sessions'],
+        })
+      }
+
+      if (session.durationMinutes % 15 !== 0) {
+        context.addIssue({
+          code: 'custom',
+          message: 'Session durations must be in 15-minute increments.',
+          path: ['sessions'],
+        })
+      }
+
+      if (!plan.input.subjects.includes(session.subject)) {
+        context.addIssue({
+          code: 'custom',
+          message: 'A session uses a subject not selected by the learner.',
+          path: ['sessions'],
+        })
+      }
+    }
+
+    if (sessionsByDate.size > 7) {
+      context.addIssue({
+        code: 'custom',
+        message: 'A plan cannot contain more than seven study days.',
+        path: ['sessions'],
+      })
+    }
+
+    for (const [date, total] of dailyMinutes) {
+      if (total > plan.input.dailyMinutes) {
+        context.addIssue({
+          code: 'custom',
+          message: `Daily study capacity exceeded on ${date}.`,
+          path: ['sessions'],
+        })
+      }
+    }
+  })
 
 const SUBJECTS: Subject[] = [
   'Mathematics',
@@ -66,6 +142,7 @@ const SUBJECTS: Subject[] = [
 const DEMO_TODAY = '2026-12-07'
 
 function App() {
+  const requestVersion = useRef(0)
   const [examDate, setExamDate] = useState('')
   const [dailyMinutes, setDailyMinutes] = useState(90)
   const [selectedSubjects, setSelectedSubjects] = useState<Subject[]>([
@@ -80,10 +157,23 @@ function App() {
   const [plan, setPlan] = useState<StudyPlan | null>(null)
   const [loading, setLoading] = useState(false)
   const [apiError, setApiError] = useState('')
+  const [retryAfterSeconds, setRetryAfterSeconds] = useState(0)
   const [scenario, setScenarioState] = useState<ApiScenario>('success')
   const [updatingSession, setUpdatingSession] = useState<string | null>(null)
 
+  useEffect(() => {
+    if (retryAfterSeconds <= 0) return
+
+    const timer = window.setTimeout(() => {
+      setRetryAfterSeconds((seconds) => seconds - 1)
+    }, 1000)
+
+    return () => window.clearTimeout(timer)
+  }, [retryAfterSeconds])
+
   function toggleSubject(subject: Subject) {
+    requestVersion.current++
+
     setSelectedSubjects((current) =>
       current.includes(subject)
         ? current.filter((item) => item !== subject)
@@ -116,8 +206,10 @@ function App() {
     setError('')
     setApiError('')
     setLoading(true)
+    const currentRequestVersion = requestVersion.current
 
     try {
+      // Existing generatePlan request
       const result = await generatePlan(
         {
           examDate,
@@ -128,7 +220,10 @@ function App() {
         crypto.randomUUID(),
       )
 
-      
+      if (currentRequestVersion !== requestVersion.current) {
+        return
+      }
+
       const validation = studyPlanSchema.safeParse(result)
 
       if (!validation.success) {
@@ -140,10 +235,23 @@ function App() {
       setPlan(validation.data)
       setSubmitted(true)
 
+    if (currentRequestVersion !== requestVersion.current) {
+      return
+    }
+
     } catch (err) {
       setApiError(
         err instanceof Error ? err.message : 'Something went wrong.',
       )
+
+      if (err instanceof ApiError && err.retryAfterMs) {
+        setRetryAfterSeconds(
+          Math.ceil(err.retryAfterMs / 1000),
+        )
+      } else {
+        setRetryAfterSeconds(0)
+      }
+
     } finally {
       setLoading(false)
     }
@@ -345,6 +453,7 @@ function App() {
                 min="2026-12-08"
                 value={examDate}
                 onChange={(event) => {
+                  requestVersion.current++
                   setExamDate(event.target.value)
                   setError('')
                   setSubmitted(false)
@@ -407,6 +516,7 @@ function App() {
                 step="15"
                 value={dailyMinutes}
                 onChange={(event) => {
+                  requestVersion.current++
                   setDailyMinutes(Number(event.target.value))
                   setSubmitted(false)
                 }}
@@ -437,6 +547,7 @@ function App() {
                 aria-label="Adjust future sessions when I fall behind"
                 className={`toggle ${adjustSchedule ? 'toggle-on' : ''}`}
                 onClick={() => {
+                  requestVersion.current++
                   setAdjustSchedule((value) => !value)
                   setSubmitted(false)
                 }}
@@ -549,11 +660,18 @@ function App() {
           </div>
         )}
 
+
         {apiError && (
           <div className="api-message error-message" role="alert">
             <div>
               <strong>Something went wrong</strong>
               <p>{apiError}</p>
+
+              {retryAfterSeconds > 0 && (
+                <p>
+                  You can retry in {retryAfterSeconds} seconds.
+                </p>
+              )}
             </div>
 
             <button
@@ -564,9 +682,11 @@ function App() {
                   .querySelector<HTMLFormElement>('.planner-card')
                   ?.requestSubmit()
               }}
-              disabled={loading}
+              disabled={loading || retryAfterSeconds > 0}
             >
-              Retry
+              {retryAfterSeconds > 0
+                ? `Retry in ${retryAfterSeconds}s`
+                : 'Retry'}
             </button>
           </div>
         )}
