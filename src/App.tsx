@@ -18,6 +18,43 @@ import {
   markSessionMissed,
   setScenario,
 } from './mockApi'
+import { z } from 'zod'
+
+
+
+const subjectSchema = z.enum([
+  'Mathematics',
+  'Science',
+  'English',
+  'History',
+])
+
+const studyPlanSchema = z.object({
+  id: z.string().min(1),
+
+  input: z.object({
+    examDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    dailyMinutes: z.number().int().min(30).max(240),
+    subjects: z.array(subjectSchema).min(1),
+    adjustSchedule: z.boolean(),
+  }),
+
+  sessions: z.array(
+    z.object({
+      id: z.string().min(1),
+      subject: subjectSchema,
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      durationMinutes: z.number().int().positive(),
+      completed: z.boolean(),
+      missed: z.boolean(),
+    }),
+  ).max(12),
+
+  version: z.number().int().positive(),
+  createdAt: z.string().datetime(),
+  unallocatedMinutes: z.number().int().nonnegative(),
+})
+
 
 const SUBJECTS: Subject[] = [
   'Mathematics',
@@ -91,8 +128,18 @@ function App() {
         crypto.randomUUID(),
       )
 
-      setPlan(result)
+      
+      const validation = studyPlanSchema.safeParse(result)
+
+      if (!validation.success) {
+        throw new Error(
+          'The planner returned an invalid study plan. Please try again.',
+        )
+      }
+
+      setPlan(validation.data)
       setSubmitted(true)
+
     } catch (err) {
       setApiError(
         err instanceof Error ? err.message : 'Something went wrong.',
@@ -260,9 +307,16 @@ function App() {
             onChange={(event) => handleScenarioChange(event.target.value)}
           >
             <option value="success">Success</option>
-            <option value="failure">Server failure</option>
+            <option value="failure">Server failure (500)</option>
             <option value="slow">Slow response</option>
             <option value="offline">Offline</option>
+            <option value="rateLimited">Rate limited (429)</option>
+            <option value="serviceUnavailable">Service unavailable (503)</option>
+            <option value="timeout">Request timeout (408)</option>
+            <option value="emptyPlan">Empty plan</option>
+            <option value="malformedPlan">Malformed plan</option>
+            <option value="completionFailure">Completion failure</option>
+            <option value="versionConflict">Version conflict (409)</option>
           </select>
         </div>
 
@@ -583,8 +637,21 @@ function App() {
               </div>
             )}
 
-            <div className="session-list">
-              {sortedSessions.map((session) => (
+            
+          <div className="session-list">
+            {sortedSessions.length === 0 ? (
+              <div className="api-message" role="status">
+                <div>
+                  <strong>No study sessions generated</strong>
+                  <p>
+                    We couldn't create any study sessions for these inputs.
+                    Try choosing a different exam date or adjusting your
+                    available study time.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              sortedSessions.map((session) => (
                 <article className="session-card" key={session.id}>
                   <div
                     className={`session-indicator ${
@@ -658,9 +725,10 @@ function App() {
                       </button>
                     )}
                   </div>
-                </article>
-              ))}
-            </div>
+              </article>
+              ))
+            )}
+          </div>
           </section>
         )}
       </div>

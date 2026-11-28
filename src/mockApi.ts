@@ -6,6 +6,24 @@ import type {
   ApiScenario,
 } from './types'
 
+
+export class ApiError extends Error {
+  status: number
+  retryAfterMs?: number
+
+  constructor(
+    message: string,
+    status: number,
+    retryAfterMs?: number,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.retryAfterMs = retryAfterMs
+  }
+}
+
+
 let currentScenario: ApiScenario = 'success'
 const plans = new Map<string, StudyPlan>()
 
@@ -17,6 +35,7 @@ function delay(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms))
 }
 
+
 async function simulateRequest() {
   if (currentScenario === 'slow') {
     await delay(2500)
@@ -25,15 +44,42 @@ async function simulateRequest() {
   }
 
   if (currentScenario === 'offline') {
-    throw new Error(
+    throw new ApiError(
       'Unable to connect. Please check your internet connection.',
+      0,
     )
   }
 
   if (currentScenario === 'failure') {
-    throw new Error('The planner service is temporarily unavailable.')
+    throw new ApiError(
+      'The planner service is temporarily unavailable.',
+      500,
+    )
+  }
+
+  if (currentScenario === 'rateLimited') {
+    throw new ApiError(
+      'Too many requests. Please wait before trying again.',
+      429,
+      5000,
+    )
+  }
+
+  if (currentScenario === 'serviceUnavailable') {
+    throw new ApiError(
+      'The planner service is temporarily unavailable. Please try again.',
+      503,
+    )
+  }
+
+  if (currentScenario === 'timeout') {
+    throw new ApiError(
+      'The request timed out. Please try again.',
+      408,
+    )
   }
 }
+
 
 function makeSessions(
   input: PlanInput,
@@ -86,6 +132,7 @@ function makeSessions(
   return sessions
 }
 
+
 export async function generatePlan(
   input: PlanInput,
   operationId: string,
@@ -99,19 +146,43 @@ export async function generatePlan(
     .toString(36)
     .slice(2, 8)}`
 
+  const sessions =
+    currentScenario === 'emptyPlan'
+      ? []
+      : makeSessions(input, planId)
+
   const plan: StudyPlan = {
     id: planId,
     input,
-    sessions: makeSessions(input, planId),
+    sessions,
     version: 1,
     createdAt: new Date().toISOString(),
     unallocatedMinutes: 0,
+  }
+
+  // Deliberately return an invalid response to test runtime validation.
+  // Do not save this malformed response as a confirmed server plan.
+  if (currentScenario === 'malformedPlan') {
+    return {
+      ...plan,
+      sessions: [
+        {
+          id: `${planId}-invalid-session`,
+          subject: input.subjects[0],
+          date: input.examDate,
+          durationMinutes: -30,
+          completed: false,
+          missed: false,
+        },
+      ],
+    }
   }
 
   plans.set(plan.id, plan)
 
   return structuredClone(plan)
 }
+
 
 export async function getPlan(planId: string): Promise<StudyPlan> {
   await simulateRequest()
@@ -139,13 +210,30 @@ export async function setSessionCompletion(
     item.sessions.some((session) => session.id === sessionId),
   )
 
+
   if (!plan) {
     throw new Error('Session not found.')
   }
 
-  if (plan.version !== expectedVersion) {
-    throw new Error('Plan has changed. Please refresh and try again.')
+  if (currentScenario === 'completionFailure') {
+    throw new ApiError(
+      'Unable to save session progress. Please try again.',
+      500,
+    )
   }
+
+  // Simulate another client updating the plan before this request.
+  if (currentScenario === 'versionConflict') {
+    plan.version++
+  }
+
+  if (plan.version !== expectedVersion) {
+    throw new ApiError(
+      'This plan was updated elsewhere. Refresh the plan before trying again.',
+      409,
+    )
+  }
+
 
   const session = plan.sessions.find((item) => item.id === sessionId)
 
